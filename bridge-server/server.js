@@ -10,11 +10,16 @@
  *   HOST                 default 0.0.0.0
  *   AUTO_REGISTER_TOKENS if "1", accept unknown lumen_ or aether_ tokens on connect
  *   LUMEN_BRIDGE_TOKEN_STORE  path to tokens.json (default: data/tokens.json)
+ *   LUMEN_BRIDGE_ADMIN_TOKEN   internal token-mint credential (minimum 32 bytes)
+ *   LUMEN_BRIDGE_TOKEN_MINT_MAX  per-principal creates per window (default: 10)
+ *   LUMEN_BRIDGE_TOKEN_MINT_WINDOW_MS  rate-limit window (default: 3600000)
+ *   LUMEN_BRIDGE_TOKEN_REGISTRY_MAX  maximum persisted tokens (default: 1000)
  *   REQUEST_TIMEOUT_MS   default 12000
  */
 
 "use strict";
 
+const crypto = require("crypto");
 const http = require("http");
 const { URL } = require("url");
 const { WebSocketServer } = require("ws");
@@ -26,13 +31,78 @@ const PORT = Number(process.env.PORT || 3100);
 const HOST = process.env.HOST || "0.0.0.0";
 const AUTO_REGISTER = process.env.AUTO_REGISTER_TOKENS === "1";
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 12_000);
+const ADMIN_TOKEN = process.env.LUMEN_BRIDGE_ADMIN_TOKEN || "";
+if (ADMIN_TOKEN && Buffer.byteLength(ADMIN_TOKEN, "utf8") < 32) {
+  throw new Error("LUMEN_BRIDGE_ADMIN_TOKEN must contain at least 32 bytes");
+}
+const MINT_WINDOW_MS = positiveInteger(
+  process.env.LUMEN_BRIDGE_TOKEN_MINT_WINDOW_MS,
+  60 * 60 * 1000,
+  "LUMEN_BRIDGE_TOKEN_MINT_WINDOW_MS"
+);
+const MINT_MAX = positiveInteger(
+  process.env.LUMEN_BRIDGE_TOKEN_MINT_MAX,
+  10,
+  "LUMEN_BRIDGE_TOKEN_MINT_MAX"
+);
 const VERSION = "1.0.0";
 
 const registry = new BridgeRegistry();
+const mintHits = new Map();
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function positiveInteger(value, fallback, name) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new TypeError(`${name} must be a positive integer`);
+  }
+  return parsed;
+}
+
+function scalarHeader(req, name) {
+  const value = req.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function hasAdminToken(req) {
+  if (!ADMIN_TOKEN) return false;
+  const supplied = scalarHeader(req, "x-lumen-bridge-admin");
+  if (typeof supplied !== "string" || !supplied) return false;
+  const actual = Buffer.from(supplied, "utf8");
+  const expected = Buffer.from(ADMIN_TOKEN, "utf8");
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+function tokenMintPrincipal(req) {
+  const delegated = scalarHeader(req, "x-lumen-mint-principal");
+  const remote = String(req.socket?.remoteAddress || "unknown").replace("::ffff:", "");
+  const source =
+    typeof delegated === "string" && delegated.length > 0 && delegated.length <= 128
+      ? `delegated:${delegated}`
+      : `socket:${remote}`;
+  return crypto.createHash("sha256").update(source).digest("hex");
+}
+
+function allowTokenMint(principal) {
+  const now = Date.now();
+  if (!mintHits.has(principal) && mintHits.size >= registry.maxTokens) {
+    return false;
+  }
+  const current = (mintHits.get(principal) || []).filter(
+    (timestamp) => now - timestamp < MINT_WINDOW_MS
+  );
+  if (current.length >= MINT_MAX) {
+    mintHits.set(principal, current);
+    return false;
+  }
+  current.push(now);
+  mintHits.set(principal, current);
+  return true;
+}
 
 function log(level, msg, extra) {
   const line = `[${new Date().toISOString()}] [${level}] ${msg}`;
@@ -148,6 +218,27 @@ async function handleHttp(req, res) {
   // Create token
   // POST /tokens  |  POST /api/tokens
   if (req.method === "POST" && (path === "/tokens" || path === "/api/tokens")) {
+    if (!ADMIN_TOKEN) {
+      sendJson(res, 503, {
+        error: "admin_auth_unconfigured",
+        message: "Token creation is unavailable",
+      });
+      return;
+    }
+    if (!hasAdminToken(req)) {
+      sendJson(res, 401, {
+        error: "admin_auth_required",
+        message: "Token creation requires internal administration authentication",
+      });
+      return;
+    }
+    if (!registry.canCreateToken()) {
+      sendJson(res, 503, {
+        error: "token_registry_full",
+        message: "Token registry capacity reached",
+      });
+      return;
+    }
     let body = null;
     try {
       body = await readBody(req);
@@ -156,7 +247,33 @@ async function handleHttp(req, res) {
       return;
     }
     const label = body && typeof body.label === "string" ? body.label : undefined;
-    const entry = registry.createToken(label);
+    if (label && Buffer.byteLength(label, "utf8") > 256) {
+      sendJson(res, 400, {
+        error: "invalid_label",
+        message: "Token label must not exceed 256 bytes",
+      });
+      return;
+    }
+    if (!allowTokenMint(tokenMintPrincipal(req))) {
+      sendJson(res, 429, {
+        error: "rate_limited",
+        message: "Too many token creates. Try again later.",
+      });
+      return;
+    }
+    let entry;
+    try {
+      entry = registry.createToken(label);
+    } catch (err) {
+      if (err.code === "token_registry_full") {
+        sendJson(res, 503, {
+          error: err.code,
+          message: "Token registry capacity reached",
+        });
+        return;
+      }
+      throw err;
+    }
     log("info", `token created ${entry.token.slice(0, 12)}…`);
     sendJson(res, 201, {
       token: entry.token,
@@ -171,24 +288,8 @@ async function handleHttp(req, res) {
     return;
   }
 
-  // List tokens — redacted by default (S2). Full secrets only on loopback + ?full=1
+  // List tokens — always redacted. Socket locality is not administration authority.
   if (req.method === "GET" && (path === "/tokens" || path === "/api/tokens")) {
-    const remote =
-      req.socket?.remoteAddress ||
-      req.headers["x-forwarded-for"] ||
-      "";
-    const ra = String(remote).replace("::ffff:", "");
-    const isLoopback =
-      ra === "127.0.0.1" || ra === "::1" || ra === "localhost";
-    const wantFull = url.searchParams.get("full") === "1";
-    if (isLoopback && wantFull) {
-      sendJson(res, 200, {
-        tokens: registry.listTokens(),
-        mode: "full",
-        warning: "localhost-only full token list",
-      });
-      return;
-    }
     sendJson(res, 200, {
       tokens: registry.listTokensPublic(),
       mode: "redacted",
@@ -566,6 +667,9 @@ server.listen(PORT, HOST, () => {
     "info",
     `Token store: ${stats.storePath || "disabled"} (loaded ${stats.tokens} token(s))`
   );
+  if (!ADMIN_TOKEN) {
+    log("warn", "Token creation disabled: LUMEN_BRIDGE_ADMIN_TOKEN is not configured");
+  }
 });
 
 // Graceful shutdown

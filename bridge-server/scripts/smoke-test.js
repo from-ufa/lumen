@@ -12,6 +12,8 @@ const path = require("path");
 const WebSocket = require("ws");
 
 const BASE = process.env.BRIDGE_SERVER_URL || "http://127.0.0.1:3100";
+const ADMIN_TOKEN = process.env.LUMEN_BRIDGE_ADMIN_TOKEN || "";
+const MINT_PRINCIPAL = "bridge-server-smoke";
 const BRIDGE_CLIENT = path.resolve(__dirname, "../../bridge/bridge.js");
 
 function req(method, urlPath, { body, headers } = {}) {
@@ -57,13 +59,23 @@ function req(method, urlPath, { body, headers } = {}) {
 }
 
 async function main() {
+  if (Buffer.byteLength(ADMIN_TOKEN, "utf8") < 32) {
+    throw new Error("LUMEN_BRIDGE_ADMIN_TOKEN must contain at least 32 bytes");
+  }
+
   console.log("== health ==");
   const health = await req("GET", "/health");
   console.log(health.status, health.body);
   if (health.status !== 200) throw new Error("health failed");
 
   console.log("\n== create token ==");
-  const created = await req("POST", "/tokens", { body: { label: "smoke" } });
+  const created = await req("POST", "/tokens", {
+    body: { label: "smoke" },
+    headers: {
+      "X-Lumen-Bridge-Admin": ADMIN_TOKEN,
+      "X-Lumen-Mint-Principal": MINT_PRINCIPAL,
+    },
+  });
   console.log(created.status, created.body);
   if (created.status !== 201 || !created.body.token) throw new Error("create token failed");
   const token = created.body.token;

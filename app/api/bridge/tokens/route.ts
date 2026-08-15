@@ -9,6 +9,7 @@ export const runtime = "nodejs";
 const mintHits = new Map<string, number[]>();
 const MINT_WINDOW_MS = 60 * 60 * 1000;
 const MINT_MAX_PER_WINDOW = 10;
+const MINT_PRINCIPAL_CACHE_MAX = 1_000;
 
 function clientIp(req: NextRequest): string {
   return (
@@ -20,6 +21,14 @@ function clientIp(req: NextRequest): string {
 
 function allowMint(ip: string): boolean {
   const now = Date.now();
+  if (!mintHits.has(ip) && mintHits.size >= MINT_PRINCIPAL_CACHE_MAX) {
+    for (const [principal, hits] of mintHits) {
+      const current = hits.filter((t) => now - t < MINT_WINDOW_MS);
+      if (current.length > 0) mintHits.set(principal, current);
+      else mintHits.delete(principal);
+    }
+    if (mintHits.size >= MINT_PRINCIPAL_CACHE_MAX) return false;
+  }
   const arr = (mintHits.get(ip) || []).filter((t) => now - t < MINT_WINDOW_MS);
   if (arr.length >= MINT_MAX_PER_WINDOW) {
     mintHits.set(ip, arr);
@@ -67,6 +76,17 @@ function redactTokensPayload(data: unknown): unknown {
  * Returns full token once (needed for Docker/Settings). Rate-limited per IP.
  */
 export async function POST(req: NextRequest) {
+  const adminToken = process.env.LUMEN_BRIDGE_ADMIN_TOKEN;
+  if (!adminToken || Buffer.byteLength(adminToken, "utf8") < 32) {
+    return NextResponse.json(
+      {
+        error: "bridge_server_unavailable",
+        message: "Bridge token creation is not configured",
+      },
+      { status: 503 }
+    );
+  }
+
   const ip = clientIp(req);
   if (!allowMint(ip)) {
     return NextResponse.json(
@@ -86,9 +106,15 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    const principal = createHash("sha256").update(ip).digest("hex");
     const upstream = await bridgeServerFetch("/tokens", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-Lumen-Bridge-Admin": adminToken,
+        "X-Lumen-Mint-Principal": principal,
+      },
       body: JSON.stringify(body ?? {}),
       timeoutMs: 8_000,
     });

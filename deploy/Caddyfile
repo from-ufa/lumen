@@ -1,6 +1,6 @@
 # Lumen — ergolumen.net
 # HTTPS via Let's Encrypt
-# UI → 127.0.0.1:3000 | Bridge WSS /ws/* → 127.0.0.1:3100
+# UI → 127.0.0.1:3000 | Bridge WSS /ws/bridge → 127.0.0.1:3100/bridge
 
 {
 	email admin@ergolumen.net
@@ -16,8 +16,25 @@ ergolumen.net, www.ergolumen.net {
 
 	encode gzip
 
-	handle_path /ws/* {
-		reverse_proxy 127.0.0.1:3100
+	@bridge_websocket {
+		expression `{http.request.orig_uri} == "/ws/bridge" || {http.request.orig_uri}.startsWith("/ws/bridge?")`
+		method GET
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+
+	handle /ws/* {
+		handle @bridge_websocket {
+			uri strip_prefix /ws
+			reverse_proxy 127.0.0.1:3100 {
+				header_up -X-Lumen-Bridge-Admin
+				header_up -X-Lumen-Mint-Principal
+			}
+		}
+
+		handle {
+			respond 404
+		}
 	}
 
 	# /devnet/* removed (S1 security) — no devnet node on this host; was dead proxy to :9153
@@ -26,6 +43,8 @@ ergolumen.net, www.ergolumen.net {
 		reverse_proxy 127.0.0.1:3000 {
 			header_up Host {host}
 			header_up X-Real-IP {remote_host}
+			header_up -X-Lumen-Bridge-Admin
+			header_up -X-Lumen-Mint-Principal
 		}
 	}
 

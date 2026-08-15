@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
+    "test": "node --test test/security-boundaries.test.js",
     "test:smoke": "node scripts/smoke-test.js"
   },
   "engines": {

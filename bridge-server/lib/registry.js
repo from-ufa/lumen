@@ -15,6 +15,16 @@ const path = require("path");
 const DEFAULT_STORE =
   process.env.LUMEN_BRIDGE_TOKEN_STORE ||
   path.join(__dirname, "..", "data", "tokens.json");
+const DEFAULT_MAX_TOKENS = 1_000;
+
+function positiveInteger(value, fallback, name) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new TypeError(`${name} must be a positive integer`);
+  }
+  return parsed;
+}
 
 /** lumen_* or legacy aether_* agent tokens */
 function isBridgeTokenFormat(token) {
@@ -33,7 +43,7 @@ function tokenPreview(token) {
 
 class BridgeRegistry {
   /**
-   * @param {{ storePath?: string, persist?: boolean }} [opts]
+   * @param {{ storePath?: string, persist?: boolean, maxTokens?: number }} [opts]
    */
   constructor(opts = {}) {
     /** @type {Map<string, { token: string, createdAt: number, label?: string }>} */
@@ -56,6 +66,11 @@ class BridgeRegistry {
 
     this.storePath = opts.storePath || DEFAULT_STORE;
     this.persistEnabled = opts.persist !== false;
+    this.maxTokens = positiveInteger(
+      opts.maxTokens ?? process.env.LUMEN_BRIDGE_TOKEN_REGISTRY_MAX,
+      DEFAULT_MAX_TOKENS,
+      "LUMEN_BRIDGE_TOKEN_REGISTRY_MAX"
+    );
     this._load();
   }
 
@@ -111,6 +126,11 @@ class BridgeRegistry {
   }
 
   createToken(label) {
+    if (!this.canCreateToken()) {
+      const err = new Error(`token registry capacity reached (${this.maxTokens})`);
+      err.code = "token_registry_full";
+      throw err;
+    }
     const token = `lumen_${crypto.randomBytes(16).toString("hex")}`;
     const entry = {
       token,
@@ -127,13 +147,17 @@ class BridgeRegistry {
     return typeof token === "string" && this.tokens.has(token);
   }
 
+  canCreateToken() {
+    return this.tokens.size < this.maxTokens;
+  }
+
   /**
    * Ensure token exists. If autoRegister is true, unknown lumen_ or aether_ tokens are stored.
    * Useful for manual tokens / smoke tests.
    */
   ensureToken(token, { autoRegister = false, label } = {}) {
     if (this.hasToken(token)) return this.tokens.get(token);
-    if (autoRegister && isBridgeTokenFormat(token)) {
+    if (autoRegister && isBridgeTokenFormat(token) && this.canCreateToken()) {
       const entry = {
         token,
         createdAt: Date.now(),
@@ -150,6 +174,7 @@ class BridgeRegistry {
   addToken(token, label) {
     if (!isBridgeTokenFormat(token)) return null;
     if (this.hasToken(token)) return this.tokens.get(token);
+    if (!this.canCreateToken()) return null;
     const entry = {
       token,
       createdAt: Date.now(),
@@ -158,16 +183,6 @@ class BridgeRegistry {
     this.tokens.set(token, entry);
     this._save();
     return entry;
-  }
-
-  listTokens() {
-    // Full secrets — only for trusted/local admin paths (avoid on public API)
-    return [...this.tokens.values()].map((t) => ({
-      token: t.token,
-      createdAt: t.createdAt,
-      label: t.label,
-      connected: this.connections.has(t.token),
-    }));
   }
 
   /** Public-safe list: no plaintext token (S2 security) */
@@ -283,6 +298,7 @@ class BridgeRegistry {
     }
     return {
       tokens: this.tokens.size,
+      tokenCapacity: this.maxTokens,
       connections: connected,
       storePath: this.persistEnabled ? this.storePath : null,
     };
