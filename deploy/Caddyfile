@@ -1,6 +1,7 @@
 # Lumen — ergolumen.net
 # HTTPS via Let's Encrypt
 # UI → 127.0.0.1:3000 | Bridge WSS /ws/bridge → 127.0.0.1:3100/bridge
+# Also: m. (Mini App), orbit. (Edge), stage. (explorer), devnet.
 
 {
 	email admin@ergolumen.net
@@ -16,6 +17,7 @@ ergolumen.net, www.ergolumen.net {
 
 	encode gzip
 
+	# PR #1 security: only WebSocket upgrade on /ws/bridge — not whole hub under /ws/*
 	@bridge_websocket {
 		expression `{http.request.orig_uri} == "/ws/bridge" || {http.request.orig_uri}.startsWith("/ws/bridge?")`
 		method GET
@@ -64,7 +66,176 @@ ergolumen.net, www.ergolumen.net {
 	}
 }
 
+# Lumen Telegram Mini App (tab shell — not the desktop site)
+# DNS: *.ergolumen.net → this host. Next proxy rewrites → /m
+m.ergolumen.net {
+	bind 0.0.0.0
+
+	encode gzip
+
+	reverse_proxy 127.0.0.1:3000 {
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up -X-Lumen-Bridge-Admin
+		header_up -X-Lumen-Mint-Principal
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Alt-Svc
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/miniapp.log {
+			roll_size 10mb
+			roll_keep 3
+		}
+	}
+}
+
+# Ergo DEVNET REST + node panel (node stays on 127.0.0.1:9153)
+# Public landing at / (no auth) so Telegram/browser can open something useful.
+# /panel, /info, REST → basic auth + reverse_proxy.
+# Credentials: /home/devnet/.panel-htpasswd-info
+devnet.ergolumen.net {
+	bind 0.0.0.0
+
+	encode gzip
+
+	# Public landing — no password (explains how to open panel)
+	@public path / /index.html /robots.txt
+	handle @public {
+		root * /var/www/devnet-landing
+		rewrite * /index.html
+		file_server
+	}
+
+	# Everything else: gate + Ergo node
+	handle {
+		basicauth {
+			devnet $2a$14$ZAi8jmFxAlrO9oRuaLync.UgY9PdQKtxRysdzblYaK2Am1VRr3Cta
+		}
+
+		reverse_proxy 127.0.0.1:9153 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Alt-Svc
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/devnet.log {
+			roll_size 10mb
+			roll_keep 3
+		}
+	}
+}
+
+# Orbit Edge API (wallet BFF) — DNS: A orbit → 80.209.232.82
+# Upstream: systemd orbit-edge.service → 127.0.0.1:8088 (nitro node-server)
+orbit.ergolumen.net {
+	bind 0.0.0.0
+
+	encode gzip
+
+	# CORS for lab/prod wallet (public read APIs)
+	@orbit_api path /api/orbit/*
+	handle @orbit_api {
+		header Access-Control-Allow-Origin *
+		header Access-Control-Allow-Methods "GET, POST, OPTIONS"
+		header Access-Control-Allow-Headers "Accept, Content-Type"
+		header Access-Control-Expose-Headers "x-orbit-edge, x-orbit-cache"
+		header Access-Control-Max-Age 86400
+
+		@options method OPTIONS
+		handle @options {
+			respond 204
+		}
+
+		reverse_proxy 127.0.0.1:8088 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			flush_interval -1
+		}
+	}
+
+	# Health + tiny landing
+	handle /healthz {
+		respond "orbit-edge ok" 200
+	}
+
+	handle {
+		respond "Orbit Edge — use /api/orbit/prices | pending | charts" 200
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Alt-Svc
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/orbit-edge.log {
+			roll_size 10mb
+			roll_keep 3
+		}
+	}
+}
+
 http://80.209.232.82, http://toa.c.hostens.cloud {
 	bind 0.0.0.0
 	redir https://ergolumen.net{uri} permanent
+}
+
+# Lumen Stage explorer — stage.ergolumen.net
+# UI → :4410 | API/WS → :4400
+stage.ergolumen.net {
+	bind 0.0.0.0
+	encode gzip
+
+	handle_path /api/* {
+		reverse_proxy 127.0.0.1:4400
+	}
+
+	handle /v1/* {
+		reverse_proxy 127.0.0.1:4400
+	}
+
+	handle /openapi.json {
+		reverse_proxy 127.0.0.1:4400
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:4410
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Alt-Svc
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/lumen-stage.log {
+			roll_size 20mb
+			roll_keep 5
+		}
+	}
 }
