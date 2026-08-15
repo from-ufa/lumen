@@ -1,7 +1,7 @@
 # Lumen — ergolumen.net
 # HTTPS via Let's Encrypt
 # UI → 127.0.0.1:3000 | Bridge WSS /ws/bridge → 127.0.0.1:3100/bridge
-# Also: m. (Mini App), orbit. (Edge), stage. (explorer), devnet.
+# Also: m. (Mini App), orbit. (Edge), stage. (explorer).
 
 {
 	email admin@ergolumen.net
@@ -39,7 +39,7 @@ ergolumen.net, www.ergolumen.net {
 		}
 	}
 
-	# /devnet/* removed (S1 security) — no devnet node on this host; was dead proxy to :9153
+	# (historical) /devnet/* path proxy removed — no local devnet on this host
 
 	handle {
 		reverse_proxy 127.0.0.1:3000 {
@@ -91,52 +91,6 @@ m.ergolumen.net {
 
 	log {
 		output file /var/log/caddy/miniapp.log {
-			roll_size 10mb
-			roll_keep 3
-		}
-	}
-}
-
-# Ergo DEVNET REST + node panel (node stays on 127.0.0.1:9153)
-# Public landing at / (no auth) so Telegram/browser can open something useful.
-# /panel, /info, REST → basic auth + reverse_proxy.
-# Credentials: /home/devnet/.panel-htpasswd-info
-devnet.ergolumen.net {
-	bind 0.0.0.0
-
-	encode gzip
-
-	# Public landing — no password (explains how to open panel)
-	@public path / /index.html /robots.txt
-	handle @public {
-		root * /var/www/devnet-landing
-		rewrite * /index.html
-		file_server
-	}
-
-	# Everything else: gate + Ergo node
-	handle {
-		basicauth {
-			devnet $2a$14$ZAi8jmFxAlrO9oRuaLync.UgY9PdQKtxRysdzblYaK2Am1VRr3Cta
-		}
-
-		reverse_proxy 127.0.0.1:9153 {
-			header_up Host {host}
-			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-Proto {scheme}
-		}
-	}
-
-	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
-		X-Content-Type-Options nosniff
-		Referrer-Policy strict-origin-when-cross-origin
-		-Alt-Svc
-		-Server
-	}
-
-	log {
-		output file /var/log/caddy/devnet.log {
 			roll_size 10mb
 			roll_keep 3
 		}
